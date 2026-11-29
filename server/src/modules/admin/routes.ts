@@ -18,6 +18,7 @@ import { assertPhonePeCreditsAdmin, createPhonePeWalletCreditRequest, decidePhon
 import { readWalletCreditReadiness } from './walletCreditReadiness.js';
 import { createRewardFundFundingRequest, decideRewardFundFundingRequest, readRewardFundDashboard, readRewardFundReadiness, submitRewardFundFundingPayment } from './rewardFundFunding.js';
 import { createOtpChallenge } from '../auth/routes.js';
+import { OTP_MAX_ATTEMPTS } from '../auth/otpPolicy.js';
 import { buildUserLookupConditions } from './userLookup.js';
 
 export const adminRouter = Router();
@@ -65,7 +66,7 @@ adminAuthRouter.post('/password/reset', adminPasswordResetIpLimit, adminPassword
     if (!isTestDemo && !['ACCEPTED', 'SENT', 'DELIVERED'].includes(challenge.deliveryStatus ?? '')) {
       throw new HttpError(401, 'ADMIN_PASSWORD_RESET_INVALID', 'The admin reset code is invalid or expired. Request a new code.');
     }
-    if (challenge.attempts >= 5) throw new HttpError(429, 'ADMIN_PASSWORD_RESET_ATTEMPTS_EXCEEDED', 'Too many incorrect codes. Request a new code.');
+    if (challenge.attempts >= OTP_MAX_ATTEMPTS) throw new HttpError(429, 'ADMIN_PASSWORD_RESET_ATTEMPTS_EXCEEDED', 'Too many incorrect codes. Request a new code.');
     if (!safeHashEqual(challenge.codeHash, hashOtp(input.phoneE164, input.code))) {
       await tx.otpChallenge.update({ where: { id: challenge.id }, data: { attempts: { increment: 1 } } });
       return false;

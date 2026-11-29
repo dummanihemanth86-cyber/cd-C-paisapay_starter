@@ -11,6 +11,7 @@ import { hashPassword, verifyPassword } from '../../lib/password.js';
 import { getGatewaySmsStatus, sendGatewaySms, SmsGatewayError } from '../../integrations/sms/androidGateway.js';
 import { sendRenflairV1Otp } from '../../integrations/sms/renflairV1.js';
 import { isOtpPhoneLimitExempt } from './otpPhoneRateLimit.js';
+import { OTP_MAX_ATTEMPTS } from './otpPolicy.js';
 import { grantWelcomeBonus } from '../users/welcomeBonus.js';
 
 export const authRouter = Router();
@@ -203,7 +204,7 @@ authRouter.post('/register/verify-otp', verifyLimit, asyncRoute(async (req, res)
     }
     const isDemo = env.otpProvider === 'demo' && challenge.deliveryStatus === 'DEMO';
     if (!isDemo && !['ACCEPTED', 'SENT', 'DELIVERED'].includes(challenge.deliveryStatus ?? '')) throw new HttpError(401, 'OTP_NOT_DELIVERED', 'The code was not accepted by the SMS provider. Request a new code.');
-    if (challenge.attempts >= 5) throw new HttpError(429, 'OTP_ATTEMPTS_EXCEEDED', 'Too many incorrect codes. Request a new code.');
+    if (challenge.attempts >= OTP_MAX_ATTEMPTS) throw new HttpError(429, 'OTP_ATTEMPTS_EXCEEDED', 'Too many incorrect codes. Request a new code.');
     if (!safeHashEqual(challenge.codeHash, hashOtp(input.phoneE164, input.code))) {
       await tx.otpChallenge.update({ where: { id: challenge.id }, data: { attempts: { increment: 1 } } });
       return { invalid: true as const };
@@ -306,7 +307,7 @@ authRouter.post('/verify-otp', verifyLimit, asyncRoute(async (req, res) => {
     if (!isActiveDemoChallenge && !['ACCEPTED', 'SENT', 'DELIVERED'].includes(challenge.deliveryStatus ?? '')) {
       throw new HttpError(401, 'OTP_NOT_DELIVERED', 'This OTP was not accepted by the SMS gateway. Request a new code.');
     }
-    if (challenge.attempts >= 5) throw new HttpError(429, 'OTP_ATTEMPTS_EXCEEDED', 'Too many incorrect codes. Request a new code.');
+    if (challenge.attempts >= OTP_MAX_ATTEMPTS) throw new HttpError(429, 'OTP_ATTEMPTS_EXCEEDED', 'Too many incorrect codes. Request a new code.');
     if (!safeHashEqual(challenge.codeHash, hashOtp(input.phoneE164, input.code))) {
       await tx.otpChallenge.update({ where: { id: challenge.id }, data: { attempts: { increment: 1 } } });
       return { invalidCode: true as const };
@@ -343,7 +344,7 @@ authRouter.post('/password/reset', passwordResetLimit, asyncRoute(async (req, re
     }
     const isTestDemo = env.isTest && env.otpProvider === 'demo' && challenge.deliveryStatus === 'DEMO';
     if (!isTestDemo && !['ACCEPTED', 'SENT', 'DELIVERED'].includes(challenge.deliveryStatus ?? '')) throw new HttpError(401, 'PASSWORD_RESET_CODE_INVALID', 'The reset code is invalid or expired. Request a new code.');
-    if (challenge.attempts >= 5) throw new HttpError(429, 'PASSWORD_RESET_ATTEMPTS_EXCEEDED', 'Too many incorrect codes. Request a new code.');
+    if (challenge.attempts >= OTP_MAX_ATTEMPTS) throw new HttpError(429, 'PASSWORD_RESET_ATTEMPTS_EXCEEDED', 'Too many incorrect codes. Request a new code.');
     if (!safeHashEqual(challenge.codeHash, hashOtp(input.phoneE164, input.code))) {
       await tx.otpChallenge.update({ where: { id: challenge.id }, data: { attempts: { increment: 1 } } });
       return false;

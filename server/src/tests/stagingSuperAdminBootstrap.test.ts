@@ -6,10 +6,43 @@ import {
   validateSingleStagingSuperAdminUserId,
 } from '../../scripts/stagingSuperAdminBootstrap.js';
 import { STAGING_FINANCIAL_FLAG_NAMES } from '../config/stagingFinancialFlags.js';
+import { OTP_MAX_ATTEMPTS } from '../modules/auth/otpPolicy.js';
 import { STAGING_DATABASE_HOST, STAGING_DATABASE_NAME } from '../../scripts/stagingSuperAdminProvision.js';
 
 const userId = '00000000-0000-4000-8000-000000000111';
 const user = { id: userId, publicId: 'STAGE11111', phoneE164: '+919876543210', status: 'ACTIVE', adminRole: null };
+type OtpCandidate = {
+  id: string;
+  phoneE164: string;
+  purpose: string;
+  consumedAt: Date | null;
+  deliveryStatus: string | null;
+  attempts: number;
+};
+
+function recentOtp(overrides: Partial<OtpCandidate> = {}): OtpCandidate {
+  return {
+    id: 'recent-consumed-otp',
+    phoneE164: user.phoneE164,
+    purpose: 'PASSWORD_RESET',
+    consumedAt: new Date(),
+    deliveryStatus: 'ACCEPTED',
+    attempts: 0,
+    ...overrides,
+  };
+}
+
+function findMatchingOtp(candidate: OtpCandidate | null) {
+  return vi.fn(async ({ where }: any) => {
+    if (!candidate) return null;
+    if (where.phoneE164 !== candidate.phoneE164) return null;
+    if (!where.purpose.in.includes(candidate.purpose)) return null;
+    if (!candidate.consumedAt || candidate.consumedAt < where.consumedAt.gte || candidate.consumedAt > where.consumedAt.lte) return null;
+    if (!where.deliveryStatus.in.includes(candidate.deliveryStatus)) return null;
+    if (candidate.attempts >= where.attempts.lt) return null;
+    return { id: candidate.id };
+  });
+}
 
 function stagingEnv(overrides: Record<string, string | undefined> = {}): Record<string, string | undefined> {
   return {
@@ -36,7 +69,7 @@ function txFixture(overrides: Record<string, any> = {}) {
     $executeRaw: vi.fn(async () => 1), $queryRaw: vi.fn(async () => []),
     user: { findUnique: vi.fn(async () => user), update: calls.userUpdate },
     adminUser: { count: vi.fn(async () => 0), create: calls.adminCreate },
-    otpChallenge: { findFirst: vi.fn(async () => ({ id: 'recent-consumed-otp' })) },
+    otpChallenge: { findFirst: findMatchingOtp(recentOtp()) },
     session: { updateMany: calls.sessions }, auditLog: { create: calls.audit },
     ...overrides,
   } as unknown as Parameters<typeof bootstrapSingleStagingSuperAdmin>[0];
@@ -82,8 +115,12 @@ describe('one-time staging SUPER_ADMIN bootstrap', () => {
     expect(() => validateSingleStagingSuperAdminPassword('valid-staging-password')).not.toThrow();
   });
 
-  it('assigns exactly one role atomically, revokes sessions, and audits after fresh OTP proof', async () => {
-    const { tx, calls } = txFixture();
+  it.each(
+    (['LOGIN', 'REGISTER', 'PASSWORD_RESET'] as const).flatMap((purpose) =>
+      (['ACCEPTED', 'SENT', 'DELIVERED'] as const).map((deliveryStatus) => [purpose, deliveryStatus] as const)),
+  )('accepts recent same-phone %s proof with %s delivery state and assigns exactly one role atomically', async (purpose, deliveryStatus) => {
+    const otpLookup = findMatchingOtp(recentOtp({ purpose, deliveryStatus }));
+    const { tx, calls } = txFixture({ otpChallenge: { findFirst: otpLookup } });
     const result = await bootstrapSingleStagingSuperAdmin(tx, { userId, passwordHash: 'scrypt-hash', operator: 'staging-operator@example.test' });
     expect(result.userId).toBe(userId);
     expect(calls.userUpdate).toHaveBeenCalledTimes(1);
@@ -97,22 +134,56 @@ describe('one-time staging SUPER_ADMIN bootstrap', () => {
     expect((tx as any).$executeRaw).toHaveBeenCalledTimes(1);
     expect(((tx as any).$executeRaw.mock.calls[0][0] as TemplateStringsArray).join(''))
       .toContain('pg_advisory_xact_lock');
-    expect((tx as any).otpChallenge.findFirst.mock.calls[0][0].where).toMatchObject({
-      phoneE164: user.phoneE164, purpose: { in: ['LOGIN', 'REGISTER'] }, consumedAt: { gte: expect.any(Date) },
+    const otpWhere = otpLookup.mock.calls[0][0].where;
+    expect(otpWhere).toMatchObject({
+      phoneE164: user.phoneE164,
+      purpose: { in: ['LOGIN', 'REGISTER', 'PASSWORD_RESET'] },
+      consumedAt: { gte: expect.any(Date), lte: expect.any(Date) },
+      deliveryStatus: { in: ['ACCEPTED', 'SENT', 'DELIVERED'] },
+      attempts: { lt: OTP_MAX_ATTEMPTS },
     });
   });
 
-  const expiredOtp = new Date(Date.now() - 16 * 60 * 1000);
+  const invalidOtpEvidence: Array<[string, OtpCandidate | null]> = [
+    ['missing', null],
+    ['failed password reset remains unconsumed', recentOtp({ consumedAt: null, attempts: 1 })],
+    ['ADMIN_PASSWORD_RESET purpose', recentOtp({ purpose: 'ADMIN_PASSWORD_RESET' })],
+    ['unknown purpose', recentOtp({ purpose: 'SOMETHING_ELSE' })],
+    ['failed delivery', recentOtp({ deliveryStatus: 'FAILED' })],
+    ['unknown delivery', recentOtp({ deliveryStatus: 'UNKNOWN' })],
+    ['missing delivery state', recentOtp({ deliveryStatus: null })],
+    ['wrong phone', recentOtp({ phoneE164: '+919876543211' })],
+    ['expired proof', recentOtp({ consumedAt: new Date(Date.now() - 16 * 60 * 1000) })],
+    ['future proof', recentOtp({ consumedAt: new Date(Date.now() + 1000) })],
+    ['attempt limit reached', recentOtp({ attempts: OTP_MAX_ATTEMPTS })],
+    ['attempt limit exceeded', recentOtp({ attempts: OTP_MAX_ATTEMPTS + 1 })],
+  ];
+
   it.each([
     ['existing Admin', { adminUser: { count: vi.fn(async () => 1), create: vi.fn() } }, /already has an Admin/],
     ['inactive user', { user: { findUnique: vi.fn(async () => ({ ...user, status: 'SUSPENDED' })), update: vi.fn() } }, /ACTIVE staging user/],
-    ['OTP missing', { otpChallenge: { findFirst: vi.fn(async () => null) }, user: { findUnique: vi.fn(async () => user), update: vi.fn() } }, /real LOGIN or REGISTER OTP/],
-    ['OTP expired', { otpChallenge: { findFirst: vi.fn(async ({ where }: any) => expiredOtp >= where.consumedAt.gte ? { id: 'expired-consumed-otp' } : null) }, user: { findUnique: vi.fn(async () => user), update: vi.fn() } }, /real LOGIN or REGISTER OTP/],
   ] as const)('does not write when %s', async (_label, overrides, expected) => {
     const { tx, calls } = txFixture(overrides);
     await expect(bootstrapSingleStagingSuperAdmin(tx, { userId, passwordHash: 'hash', operator: 'staging-operator@example.test' })).rejects.toThrow(expected);
     expect(calls.adminCreate).not.toHaveBeenCalled();
     expect(calls.userUpdate).not.toHaveBeenCalled();
+    expect(calls.sessions).not.toHaveBeenCalled();
+    expect(calls.audit).not.toHaveBeenCalled();
+  });
+
+  it.each(invalidOtpEvidence)('rejects %s proof without writing password, role, session, or audit state', async (_label, candidate) => {
+    const otpLookup = findMatchingOtp(candidate);
+    const { tx, calls } = txFixture({ otpChallenge: { findFirst: otpLookup } });
+    await expect(bootstrapSingleStagingSuperAdmin(tx, { userId, passwordHash: 'hash', operator: 'staging-operator@example.test' }))
+      .rejects.toThrow(/real LOGIN, REGISTER, or PASSWORD_RESET OTP/);
+    expect(otpLookup.mock.calls[0][0].where).toMatchObject({
+      purpose: { in: ['LOGIN', 'REGISTER', 'PASSWORD_RESET'] },
+      deliveryStatus: { in: ['ACCEPTED', 'SENT', 'DELIVERED'] },
+      attempts: { lt: OTP_MAX_ATTEMPTS },
+      consumedAt: { gte: expect.any(Date), lte: expect.any(Date) },
+    });
+    expect(calls.userUpdate).not.toHaveBeenCalled();
+    expect(calls.adminCreate).not.toHaveBeenCalled();
     expect(calls.sessions).not.toHaveBeenCalled();
     expect(calls.audit).not.toHaveBeenCalled();
   });

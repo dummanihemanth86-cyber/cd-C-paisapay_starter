@@ -3,6 +3,7 @@ import { pathToFileURL } from 'node:url';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient, type Prisma } from '../src/generated/prisma/client.js';
 import { stagingFinancialFlagViolations } from '../src/config/stagingFinancialFlags.js';
+import { OTP_MAX_ATTEMPTS } from '../src/modules/auth/otpPolicy.js';
 import { hashPassword, verifyPassword } from '../src/lib/password.js';
 import { validateStagingDatabaseTarget } from './stagingSuperAdminProvision.js';
 
@@ -57,11 +58,24 @@ export async function bootstrapSingleStagingSuperAdmin(
   if (adminCount !== 0) throw new StagingSuperAdminBootstrapError('Staging already has an Admin; first-time bootstrap is permanently disabled.');
   if (!user || user.status !== 'ACTIVE') throw new StagingSuperAdminBootstrapError('The target must be an existing ACTIVE staging user.');
   if (user.adminRole) throw new StagingSuperAdminBootstrapError('The target already has an Admin role; no role will be changed.');
-  const recentVerifiedLogin = await tx.otpChallenge.findFirst({
-    where: { phoneE164: user.phoneE164, purpose: { in: ['LOGIN', 'REGISTER'] }, consumedAt: { gte: new Date(Date.now() - 15 * 60 * 1000) } },
+  const proofCheckedAt = new Date();
+  // The ordinary password-reset route consumes all outstanding reset challenges
+  // for this phone only inside the transaction that validates a correct code and
+  // updates the account password. A failed reset only increments attempts and
+  // leaves consumedAt null; reset siblings are consumed only by that successful
+  // phone-control transaction. Delivery and attempt filters still exclude invalid
+  // or exhausted sibling challenges.
+  const recentVerifiedOtp = await tx.otpChallenge.findFirst({
+    where: {
+      phoneE164: user.phoneE164,
+      purpose: { in: ['LOGIN', 'REGISTER', 'PASSWORD_RESET'] },
+      consumedAt: { gte: new Date(proofCheckedAt.getTime() - 15 * 60 * 1000), lte: proofCheckedAt },
+      deliveryStatus: { in: ['ACCEPTED', 'SENT', 'DELIVERED'] },
+      attempts: { lt: OTP_MAX_ATTEMPTS },
+    },
     select: { id: true },
   });
-  if (!recentVerifiedLogin) throw new StagingSuperAdminBootstrapError('The target needs a real LOGIN or REGISTER OTP consumed within the last 15 minutes.');
+  if (!recentVerifiedOtp) throw new StagingSuperAdminBootstrapError('The target needs a real LOGIN, REGISTER, or PASSWORD_RESET OTP consumed within the last 15 minutes.');
 
   await tx.user.update({ where: { id: user.id }, data: { passwordHash: input.passwordHash, loginFailedAttempts: 0, loginLockedUntil: null } });
   await tx.adminUser.create({ data: { userId: user.id, role: 'SUPER_ADMIN' } });

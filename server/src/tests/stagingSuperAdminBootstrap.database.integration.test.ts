@@ -3,6 +3,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient, type Prisma } from '../generated/prisma/client.js';
 import { bootstrapSingleStagingSuperAdmin } from '../../scripts/stagingSuperAdminBootstrap.js';
+import { OTP_MAX_ATTEMPTS } from '../modules/auth/otpPolicy.js';
 
 const DATABASE_PREFIX = 'paisapay_bootstrap_it_';
 const OLD_HASH = 'synthetic-original-password-hash';
@@ -55,7 +56,22 @@ function syntheticPhone() {
   return `+1555${randomUUID().replaceAll('-', '').slice(0, 12)}`;
 }
 
-async function createSyntheticUser(options: { consumedAt?: Date; createOtp?: boolean } = {}) {
+type SyntheticOtpOptions = {
+  purpose?: string;
+  phoneE164?: string;
+  consumedAt?: Date | null;
+  deliveryStatus?: string | null;
+  attempts?: number;
+  createOtp?: boolean;
+  sibling?: {
+    purpose?: string;
+    consumedAt?: Date | null;
+    deliveryStatus?: string | null;
+    attempts?: number;
+  };
+};
+
+async function createSyntheticUser(options: SyntheticOtpOptions = {}) {
   if (!prisma) throw new Error('Local test database is not connected.');
   const phoneE164 = syntheticPhone();
   const user = await prisma.user.create({
@@ -66,12 +82,29 @@ async function createSyntheticUser(options: { consumedAt?: Date; createOtp?: boo
     const now = new Date();
     await prisma.otpChallenge.create({
       data: {
-        phoneE164,
-        purpose: 'LOGIN',
+        phoneE164: options.phoneE164 ?? phoneE164,
+        purpose: options.purpose ?? 'LOGIN',
         codeHash: `synthetic-otp-${randomUUID()}`,
         expiresAt: new Date(now.getTime() + 5 * 60 * 1000),
         resendAt: now,
-        consumedAt: options.consumedAt ?? now,
+        consumedAt: options.consumedAt === undefined ? now : options.consumedAt,
+        deliveryStatus: options.deliveryStatus === undefined ? 'ACCEPTED' : options.deliveryStatus,
+        attempts: options.attempts ?? 0,
+      },
+    });
+  }
+  if (options.sibling) {
+    const now = new Date();
+    await prisma.otpChallenge.create({
+      data: {
+        phoneE164,
+        purpose: options.sibling.purpose ?? 'PASSWORD_RESET',
+        codeHash: `synthetic-sibling-otp-${randomUUID()}`,
+        expiresAt: new Date(now.getTime() + 5 * 60 * 1000),
+        resendAt: now,
+        consumedAt: options.sibling.consumedAt === undefined ? now : options.sibling.consumedAt,
+        deliveryStatus: options.sibling.deliveryStatus === undefined ? 'ACCEPTED' : options.sibling.deliveryStatus,
+        attempts: options.sibling.attempts ?? 0,
       },
     });
   }
@@ -132,11 +165,20 @@ describe('single staging SUPER_ADMIN bootstrap on disposable PostgreSQL', () => 
 
   it.each([
     ['missing', { createOtp: false }],
-    ['expired', { consumedAt: new Date(Date.now() - 16 * 60 * 1000) }],
-  ] as const)('rejects a %s consumed OTP without changing user, Admin, session, or audit state', async (_label, options) => {
+    ['expired consumed timestamp', { consumedAt: new Date(Date.now() - 16 * 60 * 1000) }],
+    ['future consumed timestamp', { consumedAt: new Date(Date.now() + 1000) }],
+    ['Admin password reset purpose', { purpose: 'ADMIN_PASSWORD_RESET' }],
+    ['unknown purpose', { purpose: 'UNKNOWN_PURPOSE' }],
+    ['failed delivery', { deliveryStatus: 'FAILED' }],
+    ['unknown delivery', { deliveryStatus: 'UNKNOWN' }],
+    ['missing delivery status', { deliveryStatus: null }],
+    ['wrong phone', { phoneE164: '+15550000000000' }],
+    ['attempt limit reached', { attempts: OTP_MAX_ATTEMPTS }],
+    ['attempt limit exceeded', { attempts: OTP_MAX_ATTEMPTS + 1 }],
+  ] as const)('rejects a %s OTP proof without changing user, Admin, session, or audit state', async (_label, options) => {
     if (!prisma) throw new Error('Local test database is not connected.');
     const user = await createSyntheticUser(options);
-    await expect(runBootstrap(user.id, NEW_HASH_A)).rejects.toThrow(/real LOGIN or REGISTER OTP/);
+    await expect(runBootstrap(user.id, NEW_HASH_A)).rejects.toThrow(/real LOGIN, REGISTER, or PASSWORD_RESET OTP/);
 
     const after = await prisma.user.findUnique({ where: { id: user.id }, include: { adminRole: true } });
     expect(after).toMatchObject({ id: user.id, status: 'ACTIVE', passwordHash: OLD_HASH, adminRole: null });
@@ -179,9 +221,19 @@ describe('single staging SUPER_ADMIN bootstrap on disposable PostgreSQL', () => 
     expect(await prisma.adminUser.count()).toBe(0);
   });
 
-  it('serializes two simultaneous initial attempts and commits exactly one Admin, password, session revocation, and audit', async () => {
+  it('accepts successful PASSWORD_RESET evidence after its transaction consumes sibling challenges and serializes bootstrap', async () => {
     if (!prisma) throw new Error('Local test database is not connected.');
-    const user = await createSyntheticUser();
+    // The real reset route marks all outstanding PASSWORD_RESET rows for this phone
+    // consumed in one transaction after the submitted code is validated. A failed
+    // delivery sibling is consumed too, but cannot itself satisfy bootstrap proof.
+    const user = await createSyntheticUser({
+      purpose: 'PASSWORD_RESET',
+      sibling: { purpose: 'PASSWORD_RESET', deliveryStatus: 'FAILED' },
+    });
+    const challenges = await prisma.otpChallenge.findMany({ where: { phoneE164: user.phoneE164, purpose: 'PASSWORD_RESET' }, select: { consumedAt: true, deliveryStatus: true } });
+    expect(challenges).toHaveLength(2);
+    expect(challenges.every((challenge) => challenge.consumedAt instanceof Date)).toBe(true);
+    expect(challenges.map((challenge) => challenge.deliveryStatus).sort()).toEqual(['ACCEPTED', 'FAILED']);
     const attempts = await Promise.allSettled([
       runBootstrap(user.id, NEW_HASH_A),
       runBootstrap(user.id, NEW_HASH_B),

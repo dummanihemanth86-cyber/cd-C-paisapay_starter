@@ -100,10 +100,38 @@ integration('Android gateway OTP routes (PostgreSQL integration)', () => {
     expect(challenge.purpose).toBe('PASSWORD_RESET');
     expect(challenge.deliveryStatus).toBe('ACCEPTED');
     expect(challenge.codeHash).not.toBe(code);
+
+    // Seed a sibling challenge as another outstanding accepted reset row. The
+    // reset route must invalidate all such rows only after a correct submitted
+    // code. Seeding it directly avoids sending a second SMS in this test.
+    const sibling = await db.otpChallenge.create({ data: {
+      phoneE164,
+      purpose: 'PASSWORD_RESET',
+      codeHash: hashOtp(phoneE164, '000000'),
+      expiresAt: new Date(Date.now() + 5 * 60 * 1000),
+      resendAt: new Date(Date.now() + 60 * 1000),
+      deliveryStatus: 'ACCEPTED',
+    } });
+
     const wrongCode = String((Number(code) + 1) % 1_000_000).padStart(6, '0');
     await request(app).post('/api/v1/auth/password/reset').send({ phoneE164, challengeId: requested.body.challengeId, code: wrongCode, newPassword: 'new-password-456' }).expect(401);
-    expect((await db.otpChallenge.findUniqueOrThrow({ where: { id: challenge.id } })).attempts).toBe(1);
+    const failedMain = await db.otpChallenge.findUniqueOrThrow({ where: { id: challenge.id } });
+    const failedSibling = await db.otpChallenge.findUniqueOrThrow({ where: { id: sibling.id } });
+    expect(failedMain.attempts).toBe(1);
+    expect(failedMain.consumedAt).toBeNull();
+    expect(failedSibling.consumedAt).toBeNull();
+    await request(app).get('/api/v1/users/me').set('Authorization', `Bearer ${oldLogin.body.accessToken}`).expect(200);
+    await request(app).post('/api/v1/auth/password/login').send({ phoneE164, password: 'old-password-123' }).expect(200);
+
     await request(app).post('/api/v1/auth/password/reset').send({ phoneE164, challengeId: requested.body.challengeId, code, newPassword: 'new-password-456' }).expect(200);
+    const [successfulMain, consumedSibling] = await Promise.all([
+      db.otpChallenge.findUniqueOrThrow({ where: { id: challenge.id } }),
+      db.otpChallenge.findUniqueOrThrow({ where: { id: sibling.id } }),
+    ]);
+    expect(successfulMain.consumedAt).toBeInstanceOf(Date);
+    expect(consumedSibling.consumedAt).toEqual(successfulMain.consumedAt);
+    expect(successfulMain.deliveryStatus).toBe('ACCEPTED');
+    expect(consumedSibling.deliveryStatus).toBe('ACCEPTED');
     await request(app).post('/api/v1/auth/password/reset').send({ phoneE164, challengeId: requested.body.challengeId, code, newPassword: 'another-password-789' }).expect(401);
     await request(app).get('/api/v1/users/me').set('Authorization', `Bearer ${oldLogin.body.accessToken}`).expect(401);
     await request(app).post('/api/v1/auth/password/login').send({ phoneE164, password: 'old-password-123' }).expect(401);
