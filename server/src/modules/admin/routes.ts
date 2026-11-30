@@ -11,6 +11,7 @@ import { getPaymentMethodAvailability } from '../payments/availability.js';
 import { verifyPassword, hashPassword } from '../../lib/password.js';
 import { hashOtp, hashToken, newOpaqueToken, safeHashEqual } from '../../lib/security.js';
 import { env } from '../../config/env.js';
+import { classifyStagingFinancialFlags } from '../../config/stagingFinancialFlags.js';
 import { formatReportResult, hasMoney, reportQuerySchema, safeSettingsSnapshot, type ReportKind } from './reporting.js';
 import { MAX_ADMIN_ADJUSTMENT_PAISE, MIN_SUPER_ADMIN_WALLET_CREDIT_PAISE } from './walletAdjustment.js';
 import { createCreditRequest, decideCreditRequest, createFundingRequest, decideFundingRequest, ADMIN_ADJUSTMENT_FUND_ID, ADMIN_SETTLEMENT_CASH_ID } from './walletCreditWorkflow.js';
@@ -128,6 +129,7 @@ const adminMutationLimit = rateLimit({ windowMs: 15 * 60 * 1000, limit: 20, stan
 const pageInput = z.object({ page: z.coerce.number().int().min(1).default(1), pageSize: z.coerce.number().int().min(1).max(100).default(25), q: z.string().trim().max(120).optional(), status: z.string().trim().max(40).optional() });
 const financeRoles = new Set(['FINANCE', 'ADMIN', 'SUPER_ADMIN']);
 const operationsRoles = new Set(['OPERATIONS', 'ADMIN', 'SUPER_ADMIN']);
+const superAdminRole = new Set(['SUPER_ADMIN']);
 function requireRole(role: string | undefined, allowed: Set<string>) { if (!role || !allowed.has(role)) throw new HttpError(403, 'ADMIN_PERMISSION_DENIED', 'Your administrator role cannot perform this action.'); }
 const phoneMasked = (phone: string) => `${phone.slice(0, Math.max(0, phone.length - 4)).replace(/\d/g, '*')}${phone.slice(-4)}`;
 const phonePeCreditRequestForApi = (request: any) => {
@@ -643,6 +645,14 @@ function rewardFundRecordForApi(record: RewardFundRecordForApi) {
 adminRouter.get('/reward-fund/readiness', asyncRoute(async (req, res) => {
   requireRole(req.auth!.role, new Set(['SUPER_ADMIN']));
   res.json(await readRewardFundReadiness(databaseRequired()));
+}));
+
+adminRouter.get('/staging/financial-flags', asyncRoute(async (req, res) => {
+  requireRole(req.auth!.role, superAdminRole);
+  if (!env.isExplicitRenderStaging) {
+    return res.status(404).json({ error: { code: 'ROUTE_NOT_FOUND', message: 'The requested API route was not found.' } });
+  }
+  res.json({ flags: classifyStagingFinancialFlags(process.env) });
 }));
 
 adminRouter.get('/reward-fund/dashboard', asyncRoute(async (req, res) => {

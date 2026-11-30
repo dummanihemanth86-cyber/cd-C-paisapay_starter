@@ -26,6 +26,11 @@ import { getLatestUserAppRelease } from './modules/appRelease/release.js';
 
 export const app = express();
 app.disable('x-powered-by');
+app.use('/api/v1/admin/staging/financial-flags', (_req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, max-age=0');
+  res.setHeader('Pragma', 'no-cache');
+  next();
+});
 app.use(helmet());
 app.use(cors({ origin: (origin, callback) => {
   if (!origin || origin === 'https://paisapay-api.onrender.com' || env.appOrigins.includes(origin)) return callback(null, true);
@@ -98,6 +103,7 @@ app.use('/api/v1', (req, res, next) => {
     ['/admin/deposits/upi', 'POST'],
     ['/admin/wallet/credits/requests', 'GET'], ['/admin/wallet/credits/requests', 'POST'], ['/admin/wallet/funding/requests', 'GET'], ['/admin/wallet/funding/requests', 'POST'], ['/admin/wallet/reconciliation', 'GET'],
     ['/admin/reward-fund/readiness', 'GET'], ['/admin/reward-fund/dashboard', 'GET'], ['/admin/reward-fund/fundings', 'GET'], ['/admin/reward-fund/fundings', 'POST'], ['/admin/reward-fund/funding-requests', 'POST'],
+    ['/admin/staging/financial-flags', 'GET'],
     ['/admin/wallet/phonepe-credits/readiness', 'GET'], ['/admin/wallet/phonepe-credits/requests', 'GET'], ['/admin/wallet/phonepe-credits/requests', 'POST'],
   ].some(([route, method]) => path === route && req.method === method) ||
     (/^\/auth\/otp-status\/[^/]+$/.test(path) && req.method === 'GET') ||

@@ -21,6 +21,7 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
 
 export async function requireAdmin(req: Request, res: Response, next: NextFunction) {
   try {
+    if (!req.auth) return res.status(401).json({ error: { code: 'AUTH_REQUIRED', message: 'Sign in to continue.' } });
     const db = databaseRequired();
     const admin = await db.adminUser.findUnique({ where: { userId: req.auth!.userId } });
     if (!admin) return res.status(403).json({ error: { code: 'ADMIN_REQUIRED', message: 'Administrator access is required.' } });

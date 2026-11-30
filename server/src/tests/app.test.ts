@@ -53,6 +53,7 @@ describe('PaisaPay API foundation', () => {
       ['POST', '/admin/users/00000000-0000-4000-8000-000000000001/wallet/credit'],
       ['GET', '/admin/wallet/credits/requests'], ['GET', '/admin/wallet/funding/requests'], ['GET', '/admin/wallet/reconciliation'],
       ['GET', '/admin/reward-fund/readiness'], ['GET', '/admin/reward-fund/dashboard'], ['GET', '/admin/reward-fund/fundings'],
+      ['GET', '/admin/staging/financial-flags'],
       ['POST', '/admin/reward-fund/fundings'], ['POST', '/admin/reward-fund/funding-requests'],
       ['POST', '/admin/reward-fund/funding-requests/00000000-0000-4000-8000-000000000001/submit'],
       ['POST', '/admin/reward-fund/funding-requests/00000000-0000-4000-8000-000000000001/decision'],

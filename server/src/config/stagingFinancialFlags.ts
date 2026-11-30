@@ -22,6 +22,21 @@ export const STAGING_FINANCIAL_FLAG_NAMES = [
   'WELCOME_BONUS_ENABLED',
 ] as const;
 
+export type StagingFinancialFlagStatus = 'EXACT_FALSE' | 'NOT_FALSE' | 'NOT_VERIFIED';
+export type StagingFinancialFlagStatusMap = Record<(typeof STAGING_FINANCIAL_FLAG_NAMES)[number], StagingFinancialFlagStatus>;
+
+/** Classify raw runtime values without returning or logging those values. */
+export function classifyStagingFinancialFlags(
+  values: Readonly<Record<string, string | undefined>>,
+): StagingFinancialFlagStatusMap {
+  return Object.fromEntries(STAGING_FINANCIAL_FLAG_NAMES.map((name) => {
+    if (!Object.prototype.hasOwnProperty.call(values, name) || values[name] === undefined) {
+      return [name, 'NOT_VERIFIED'];
+    }
+    return [name, values[name] === 'false' ? 'EXACT_FALSE' : 'NOT_FALSE'];
+  })) as StagingFinancialFlagStatusMap;
+}
+
 export function stagingFinancialFlagViolations(values: Readonly<Record<string, string | undefined>>) {
   return STAGING_FINANCIAL_FLAG_NAMES.filter((name) => values[name] !== 'false');
 }

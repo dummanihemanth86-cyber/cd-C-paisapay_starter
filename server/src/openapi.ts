@@ -295,6 +295,23 @@ const openapiBase = {
     },
     '/admin/wallet/funding/requests/{id}/decision': { post: { summary: 'Approve or reject funding evidence; approval requires an independent cleared-funds attestation and posts a balanced cash-to-adjustment-fund journal', parameters: [{ in: 'path', name: 'id', required: true, schema: { type: 'string', format: 'uuid' } }], requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['decision', 'reason'], additionalProperties: false, properties: { decision: { type: 'string', enum: ['APPROVE', 'REJECT'] }, reason: { type: 'string', minLength: 8, maxLength: 500 }, evidenceVerified: { type: 'boolean', default: false } } } } } }, responses: { '200': { description: 'Decision, accounting journal and audit result' }, '403': { description: 'Maker cannot check; active SUPER_ADMIN required' }, '409': { description: 'Evidence not attested or request already decided' }, '503': { description: 'Funding workflow or account unavailable' } } } },
     '/admin/reward-fund/readiness': { get: { summary: 'Read the verified-deposit reward reserve balance and activation blockers; this endpoint never changes financial state', responses: { '200': { description: 'Reward reserve balance, funding totals, reward gate and exact activation blockers' }, '403': { description: 'SUPER_ADMIN role required' } } } },
+    '/admin/staging/financial-flags': {
+      get: {
+        security: [{ bearerAuth: [] }],
+        summary: 'Read status-only classifications for the 17 raw financial flags from the explicitly identified Staging runtime (SUPER_ADMIN only)',
+        responses: {
+          '200': {
+            description: 'Per-flag status only; raw environment values are never returned. Response is not cacheable.',
+            content: { 'application/json': { schema: {
+              type: 'object', additionalProperties: false, required: ['flags'],
+              properties: { flags: { type: 'object', additionalProperties: { type: 'string', enum: ['EXACT_FALSE', 'NOT_FALSE', 'NOT_VERIFIED'] } } },
+            } } },
+          },
+          '403': { description: 'SUPER_ADMIN role required' },
+          '404': { description: 'Route is available only on the explicitly identified Staging service' },
+        },
+      },
+    },
     '/admin/reward-fund/dashboard': { get: { summary: 'Read reward-fund balance, verified funding receipts, pending requests, and reward history (Super Admin only)', responses: { '200': { description: 'Reward funding dashboard data' }, '403': { description: 'SUPER_ADMIN role required' } } } },
     '/admin/reward-fund/fundings': {
       get: { summary: 'List hash-only records of independently verified reward reserve funding', parameters: [{ in: 'query', name: 'page', schema: { type: 'integer', minimum: 1, default: 1 } }, { in: 'query', name: 'pageSize', schema: { type: 'integer', minimum: 1, maximum: 100, default: 25 } }], responses: { '200': { description: 'Paginated reward reserve funding records' }, '403': { description: 'SUPER_ADMIN role required' } } },
