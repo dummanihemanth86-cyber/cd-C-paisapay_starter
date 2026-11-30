@@ -1,4 +1,5 @@
 import { pathToFileURL } from 'node:url';
+import { checkServerIdentity } from 'node:tls';
 import { Client, type ClientConfig } from 'pg';
 import { STAGING_FINANCIAL_FLAG_NAMES } from '../src/config/stagingFinancialFlags.js';
 import { OTP_MAX_ATTEMPTS } from '../src/modules/auth/otpPolicy.js';
@@ -19,13 +20,20 @@ export type StagingSuperAdminPreflightReport = {
   otpProof: PreflightCheck;
   adminRecords: PreflightCheck;
 };
-export type StagingReadonlyConfig = { connectionString: string; approvedPhoneE164: string };
+export type StagingReadonlyConfig = {
+  host: string;
+  port: number;
+  database: string;
+  username: string;
+  password: string;
+  approvedPhoneE164: string;
+};
 
 export interface ReadonlyPgClient {
   connect(): Promise<void>;
   query(sql: string, values?: unknown[]): Promise<{ rows: Array<Record<string, unknown>> }>;
   end(): Promise<void>;
-  connection?: { stream?: { encrypted?: boolean } };
+  connection?: { stream?: { encrypted?: boolean; authorized?: boolean; authorizationError?: Error | string | null } };
 }
 export type ReadonlyPgClientFactory = (config: ClientConfig) => ReadonlyPgClient;
 
@@ -78,9 +86,11 @@ export function validateStagingReadonlyEnvironment(
 
   let username = '';
   let databaseName = '';
+  let password = '';
   try {
     username = decodeURIComponent(url.username);
     databaseName = decodeURIComponent(url.pathname.slice(1));
+    password = decodeURIComponent(url.password);
   } catch {
     throw new Error('The dedicated read-only database URL is invalid.');
   }
@@ -90,13 +100,17 @@ export function validateStagingReadonlyEnvironment(
     throw new Error('The dedicated connection must target the allowlisted Staging database using its read-only role.');
   }
   if (databaseName !== STAGING_DATABASE_NAME) throw new Error('The dedicated read-only connection must target paisapay_staging.');
-  if (username !== STAGING_READONLY_DATABASE_USER || !url.password) {
+  if (username !== STAGING_READONLY_DATABASE_USER || !password) {
     throw new Error('The database username must use the dedicated read-only role.');
   }
+  if (url.port && url.port !== '5432') {
+    throw new Error('The dedicated read-only connection must use the PostgreSQL port 5432.');
+  }
 
-  const sslModes = url.searchParams.getAll('sslmode');
-  if (sslModes.length !== 1 || sslModes[0] !== 'require' || url.searchParams.has('ssl')) {
-    throw new Error('The dedicated read-only database URL must specify exactly one sslmode=require and no SSL override.');
+  const queryParameters = Array.from(url.searchParams.entries());
+  if (url.hash || queryParameters.length !== 1
+    || queryParameters[0][0] !== 'sslmode' || queryParameters[0][1] !== 'require') {
+    throw new Error('The dedicated read-only database URL must contain only sslmode=require; all other query parameters and fragments are rejected.');
   }
 
   const approvedPhoneE164 = values[STAGING_APPROVED_ACCOUNT_PHONE_ENV];
@@ -104,7 +118,14 @@ export function validateStagingReadonlyEnvironment(
     throw new Error(`${STAGING_APPROVED_ACCOUNT_PHONE_ENV} must contain the privately configured owner-approved E.164 selector.`);
   }
 
-  return { connectionString, approvedPhoneE164 };
+  return {
+    host: STAGING_DATABASE_HOST,
+    port: 5432,
+    database: STAGING_DATABASE_NAME,
+    username,
+    password,
+    approvedPhoneE164,
+  };
 }
 
 function check(status: 'PASS' | 'FAIL', reason: string): PreflightCheck {
@@ -133,8 +154,11 @@ function initialReport(values: Readonly<Record<string, string | undefined>>): St
   };
 }
 
-function hasEncryptedTransport(client: ReadonlyPgClient): boolean {
-  return client.connection?.stream?.encrypted === true;
+function hasVerifiedEncryptedTransport(client: ReadonlyPgClient): boolean {
+  const stream = client.connection?.stream;
+  return stream?.encrypted === true
+    && stream.authorized === true
+    && (stream.authorizationError === undefined || stream.authorizationError === null);
 }
 
 function rowBoolean(row: Record<string, unknown> | undefined, key: string): boolean {
@@ -168,7 +192,16 @@ export async function verifyStagingSuperAdminPreconditions(
   }
 
   const client = createClient({
-    connectionString: config.connectionString,
+    host: config.host,
+    port: config.port,
+    database: config.database,
+    user: config.username,
+    password: config.password,
+    ssl: {
+      rejectUnauthorized: true,
+      servername: STAGING_DATABASE_HOST,
+      checkServerIdentity: (_servername, certificate) => checkServerIdentity(STAGING_DATABASE_HOST, certificate),
+    },
     connectionTimeoutMillis: 10_000,
     statement_timeout: STAGING_READONLY_STATEMENT_TIMEOUT_MS,
     application_name: 'paisapay-staging-readonly-preflight',
@@ -176,12 +209,12 @@ export async function verifyStagingSuperAdminPreconditions(
   let transactionOpen = false;
   try {
     await client.connect();
-    if (!hasEncryptedTransport(client)) {
-      report.database = check('FAIL', 'database connection did not negotiate TLS');
-      report.tls = check('FAIL', 'database transport was not encrypted');
+    if (!hasVerifiedEncryptedTransport(client)) {
+      report.database = check('FAIL', 'database connection did not negotiate verified TLS');
+      report.tls = check('FAIL', 'TLS encryption and certificate/hostname verification are required');
       return report;
     }
-    report.tls = check('PASS', 'TLS is active with the approved require mode');
+    report.tls = check('PASS', 'TLS encryption and certificate/hostname verification are active');
 
     await client.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
     transactionOpen = true;

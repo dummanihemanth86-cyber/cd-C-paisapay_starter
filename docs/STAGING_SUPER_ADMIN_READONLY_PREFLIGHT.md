@@ -6,7 +6,7 @@ This command reports whether the prerequisites for the separately approved first
 
 Configure these values only on the Render service `paisapay-api-staging`, using its protected environment-variable UI or an approved secret manager:
 
-- `PAISAPAY_STAGING_READONLY_DATABASE_URL`: URL for the dedicated role `paisapay_staging_readonly`, pinned to `dpg-dbnnr3jl550s73fnn4f0-a.oregon-postgres.render.com/paisapay_staging`, with exactly one `sslmode=require` query parameter. This approval applies only to the SELECT-only verifier. Do not use `PAISAPAY_STAGING_ADMIN_DATABASE_URL`, `DATABASE_URL`, or any Production URL as a fallback.
+- `PAISAPAY_STAGING_READONLY_DATABASE_URL`: URL for the dedicated role `paisapay_staging_readonly`, pinned to `dpg-dbnnr3jl550s73fnn4f0-a.oregon-postgres.render.com/paisapay_staging`, with `sslmode=require` as its only query parameter and no fragment. The verifier independently builds the connection from that validated host/database/role, requires PostgreSQL port 5432, and explicitly enables certificate and hostname verification. This approval applies only to the SELECT-only verifier. Do not use `PAISAPAY_STAGING_ADMIN_DATABASE_URL`, `DATABASE_URL`, or any Production URL as a fallback.
 - `PAISAPAY_STAGING_APPROVED_ACCOUNT_PHONE_E164`: the owner-approved account selector in normalized E.164 form. Store it as protected configuration. The verifier uses it only as a bound query parameter and never prints it.
 - Set each of the following financial gates explicitly to the literal string `false`. The verifier checks raw process environment values, not application defaults or parsed booleans. Missing and unrecognized values fail closed:
 
@@ -40,7 +40,7 @@ The zero-Admin check additionally requires exactly `SELECT (id)` on `public.admi
 
 ## Render execution
 
-Run the verifier only after it has been reviewed and included in the Staging service build. It validates the exact Render Staging identity, pinned database hostname/name and role, `sslmode=require`, encrypted transport, and all 17 raw financial flag values. It opens a PostgreSQL `READ ONLY` transaction, applies a bounded statement timeout through the client configuration, issues only parameterized `SELECT` statements inside the transaction, then rolls it back. Output contains PASS/FAIL statuses and safe reasons only.
+Run the verifier only after it has been reviewed and included in the Staging service build. It validates the exact Render Staging identity, pinned database hostname/name and role, the sole `sslmode=require` query parameter, verified encrypted transport, and all 17 raw financial flag values. It does not pass the URL to node-postgres, preventing parser query overrides from changing the target or TLS settings. It opens a PostgreSQL `READ ONLY` transaction, applies a bounded statement timeout through the client configuration, issues only parameterized `SELECT` statements inside the transaction, then rolls it back. Output contains PASS/FAIL statuses and safe reasons only.
 
 The Render CLI supports running one command directly over SSH. For an isolated ephemeral Staging instance, the command form is:
 

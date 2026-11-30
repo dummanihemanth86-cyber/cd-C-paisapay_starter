@@ -1,5 +1,4 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Client } from 'pg';
 import type { ClientConfig } from 'pg';
 import {
   formatStagingPreflightReport,
@@ -52,7 +51,7 @@ function fakeClient(rowsBySql: (sql: string, values?: unknown[]) => Record<strin
 }) {
   const calls: Array<{ sql: string; values?: unknown[] }> = [];
   const fake = {
-    connection: { stream: { encrypted: true } },
+    connection: { stream: { encrypted: true, authorized: true, authorizationError: null } },
     connect: vi.fn(async () => undefined),
     query: vi.fn(async (sql: string, values?: unknown[]) => {
       calls.push({ sql, values });
@@ -69,7 +68,11 @@ afterEach(() => vi.restoreAllMocks());
 describe('Staging read-only SUPER_ADMIN preflight', () => {
   it('accepts only the pinned Staging host/database and dedicated read-only role with sslmode=require', () => {
     expect(validateStagingReadonlyEnvironment(validEnvironment())).toEqual({
-      connectionString: readOnlyUrl,
+      host: STAGING_DATABASE_HOST,
+      port: 5432,
+      database: STAGING_DATABASE_NAME,
+      username: STAGING_READONLY_DATABASE_USER,
+      password: 'synthetic-secret',
       approvedPhoneE164: approvedPhone,
     });
     expect(() => validateStagingReadonlyEnvironment(validEnvironment({
@@ -93,21 +96,42 @@ describe('Staging read-only SUPER_ADMIN preflight', () => {
   });
 
   it.each([
-    ['missing', `postgresql://${STAGING_READONLY_DATABASE_USER}:secret@${STAGING_DATABASE_HOST}/${STAGING_DATABASE_NAME}`],
-    ['disabled', `postgresql://paisapay_staging_readonly:secret@${STAGING_DATABASE_HOST}/${STAGING_DATABASE_NAME}?sslmode=disable`],
-    ['verify-full', `postgresql://paisapay_staging_readonly:secret@${STAGING_DATABASE_HOST}/${STAGING_DATABASE_NAME}?sslmode=verify-full`],
-    ['duplicate mode', `postgresql://paisapay_staging_readonly:secret@${STAGING_DATABASE_HOST}/${STAGING_DATABASE_NAME}?sslmode=require&sslmode=require`],
-    ['override', `postgresql://paisapay_staging_readonly:secret@${STAGING_DATABASE_HOST}/${STAGING_DATABASE_NAME}?sslmode=require&ssl=false`],
-  ])('rejects %s TLS configuration', (_label, url) => {
+    ['missing sslmode', `postgresql://${STAGING_READONLY_DATABASE_USER}:secret@${STAGING_DATABASE_HOST}/${STAGING_DATABASE_NAME}`],
+    ['sslmode=disable', `postgresql://${STAGING_READONLY_DATABASE_USER}:secret@${STAGING_DATABASE_HOST}/${STAGING_DATABASE_NAME}?sslmode=disable`],
+    ['sslmode=verify-full', `postgresql://${STAGING_READONLY_DATABASE_USER}:secret@${STAGING_DATABASE_HOST}/${STAGING_DATABASE_NAME}?sslmode=verify-full`],
+    ['duplicate sslmode', `postgresql://${STAGING_READONLY_DATABASE_USER}:secret@${STAGING_DATABASE_HOST}/${STAGING_DATABASE_NAME}?sslmode=require&sslmode=require`],
+    ['ssl override', `postgresql://${STAGING_READONLY_DATABASE_USER}:secret@${STAGING_DATABASE_HOST}/${STAGING_DATABASE_NAME}?sslmode=require&ssl=false`],
+    ['host override', `postgresql://${STAGING_READONLY_DATABASE_USER}:secret@${STAGING_DATABASE_HOST}/${STAGING_DATABASE_NAME}?sslmode=require&host=other.example`],
+    ['libpq compatibility override', `postgresql://${STAGING_READONLY_DATABASE_USER}:secret@${STAGING_DATABASE_HOST}/${STAGING_DATABASE_NAME}?sslmode=require&uselibpqcompat=true`],
+    ['root certificate override', `postgresql://${STAGING_READONLY_DATABASE_USER}:secret@${STAGING_DATABASE_HOST}/${STAGING_DATABASE_NAME}?sslmode=require&sslrootcert=/tmp/custom-root.crt`],
+    ['unexpected parameter', `postgresql://${STAGING_READONLY_DATABASE_USER}:secret@${STAGING_DATABASE_HOST}/${STAGING_DATABASE_NAME}?sslmode=require&application_name=unexpected`],
+    ['nonstandard port', `postgresql://${STAGING_READONLY_DATABASE_USER}:secret@${STAGING_DATABASE_HOST}:5433/${STAGING_DATABASE_NAME}?sslmode=require`],
+    ['fragment', `postgresql://${STAGING_READONLY_DATABASE_USER}:secret@${STAGING_DATABASE_HOST}/${STAGING_DATABASE_NAME}?sslmode=require#unexpected`],
+  ])('rejects %s', (_label, url) => {
     expect(() => validateStagingReadonlyEnvironment(validEnvironment({ [STAGING_READONLY_DATABASE_URL_ENV]: url })))
-      .toThrow(/sslmode=require/);
+      .toThrow();
   });
 
-  it('configures the installed node-postgres client for TLS from sslmode=require', () => {
-    const client = new Client({ connectionString: readOnlyUrl, statement_timeout: STAGING_READONLY_STATEMENT_TIMEOUT_MS });
-    const parameters = (client as unknown as { connectionParameters: { ssl?: unknown; statement_timeout?: number } }).connectionParameters;
-    expect(Boolean(parameters.ssl)).toBe(true);
-    expect(parameters.statement_timeout).toBe(STAGING_READONLY_STATEMENT_TIMEOUT_MS);
+  it('passes only the validated connection target and strict TLS config to node-postgres', async () => {
+    let clientConfig: ClientConfig | undefined;
+    const { fake } = fakeClient();
+    await verifyStagingSuperAdminPreconditions(validEnvironment(), (config) => {
+      clientConfig = config;
+      return fake;
+    });
+
+    expect(clientConfig?.host).toBe(STAGING_DATABASE_HOST);
+    expect(clientConfig?.port).toBe(5432);
+    expect(clientConfig?.database).toBe(STAGING_DATABASE_NAME);
+    expect(clientConfig?.user).toBe(STAGING_READONLY_DATABASE_USER);
+    expect(clientConfig?.password).toBe('synthetic-secret');
+    expect(clientConfig?.connectionString).toBeUndefined();
+    expect(clientConfig?.ssl).toMatchObject({
+      rejectUnauthorized: true,
+      servername: STAGING_DATABASE_HOST,
+      checkServerIdentity: expect.any(Function),
+    });
+    expect(clientConfig?.statement_timeout).toBe(STAGING_READONLY_STATEMENT_TIMEOUT_MS);
   });
 
   it('leaves the Bootstrap connection validator on sslmode=verify-full', () => {
@@ -205,6 +229,15 @@ describe('Staging read-only SUPER_ADMIN preflight', () => {
   it('fails if the transport is not encrypted and does not query the database', async () => {
     const { fake, calls } = fakeClient();
     fake.connection!.stream!.encrypted = false;
+    const report = await verifyStagingSuperAdminPreconditions(validEnvironment(), () => fake);
+    expect(report.tls.status).toBe('FAIL');
+    expect(calls).toHaveLength(0);
+  });
+
+  it('fails if TLS is encrypted but the peer certificate or hostname was not verified', async () => {
+    const { fake, calls } = fakeClient();
+    fake.connection!.stream!.authorized = false;
+    fake.connection!.stream!.authorizationError = 'CERT_UNTRUSTED';
     const report = await verifyStagingSuperAdminPreconditions(validEnvironment(), () => fake);
     expect(report.tls.status).toBe('FAIL');
     expect(calls).toHaveLength(0);
