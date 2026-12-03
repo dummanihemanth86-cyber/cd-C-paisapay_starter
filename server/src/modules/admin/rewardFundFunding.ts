@@ -6,7 +6,6 @@ import { requireActiveSuperAdmin, hashExternalReference, ADMIN_SETTLEMENT_CASH_I
 import { lockPaymentReference } from '../payments/paymentReferenceLock.js';
 import { REWARD_FUND_ACCOUNT_ID } from '../payments/rewardWallet.js';
 import { processPendingRewardAccruals } from '../payments/depositReward.js';
-import { assertIndependentFundingVerifier } from '../payments/rewardSafety.js';
 import { inspectRewardReserve } from '../payments/rewardReserve.js';
 
 export { REWARD_FUND_ACCOUNT_ID };
@@ -86,7 +85,6 @@ export async function recordRewardFundFunding(tx: Prisma.TransactionClient, inpu
   if (!env.rewardFundFundingEnabled) throw new HttpError(503, 'REWARD_FUNDING_DISABLED', 'Reward reserve funding is disabled on this server. No ledger entry was created.');
   if (!env.p2pOrderRewardFundAccountId || env.p2pOrderRewardFundingSource !== 'DEDICATED_REWARD_FUND') throw new HttpError(503, 'REWARD_FUND_MAPPING_REQUIRED', 'Map the dedicated reward reserve account and funding source before recording reserve funding.');
   if (!input.fundingRequestId || !input.makerUserId) throw new HttpError(409, 'REWARD_FUNDING_REQUEST_REQUIRED', 'Reserve funding must be verified against an existing maker request.');
-  assertIndependentFundingVerifier(input.makerUserId, input.verifiedByUserId);
   await requireActiveSuperAdmin(tx, input.verifiedByUserId);
   if (!Number.isSafeInteger(input.amountPaise) || input.amountPaise <= 0 || input.amountPaise > MAX_REWARD_FUNDING_PAISE) {
     throw new HttpError(400, 'REWARD_FUNDING_AMOUNT_INVALID', 'Funding amount must be positive and within the supported limit.');
@@ -137,6 +135,9 @@ export async function recordRewardFundFunding(tx: Prisma.TransactionClient, inpu
   }
 
   const rewardFundAccountId = env.p2pOrderRewardFundAccountId;
+  const verificationMode = input.makerUserId === input.verifiedByUserId
+    ? 'SINGLE_SUPER_ADMIN_SELF_VERIFIED'
+    : 'INDEPENDENT_SUPER_ADMIN';
   const [cash, rewardFund] = await Promise.all([
     tx.ledgerAccount.upsert({ where: { id: ADMIN_SETTLEMENT_CASH_ID }, create: { id: ADMIN_SETTLEMENT_CASH_ID, type: 'SETTLEMENT_CASH', currency: 'INR' }, update: {} }),
     tx.ledgerAccount.upsert({ where: { id: rewardFundAccountId }, create: { id: rewardFundAccountId, type: 'REWARD_FUND', currency: 'INR' }, update: {} }),
@@ -165,6 +166,7 @@ export async function recordRewardFundFunding(tx: Prisma.TransactionClient, inpu
       statementDate: input.statementDate.toISOString().slice(0, 10),
       makerUserId: input.makerUserId,
       verifierUserId: input.verifiedByUserId,
+      verificationMode,
       clearedFundsManuallyVerified: true,
       externalProviderVerification: false,
       rewardFundAccountId: rewardFund.id,
@@ -195,7 +197,7 @@ export async function recordRewardFundFunding(tx: Prisma.TransactionClient, inpu
     action: 'REWARD_FUNDING_RECONCILED',
     target: `REWARD_FUND_FUNDING_RECORD:${record.id}`,
     reason: input.reason.trim(),
-    metadata: { makerUserId: input.makerUserId, verifierUserId: input.verifiedByUserId, amountPaise: String(input.amountPaise), currency: 'INR', externalReferenceHash, evidenceReference: input.evidenceReference.trim(), evidenceSha256, statementDate: input.statementDate.toISOString().slice(0, 10), ledgerTransactionId: ledger.id, rewardFundAccountId: rewardFund.id, fundingRequestId: input.fundingRequestId, verificationMethod: 'MANUAL_RECEIVER_SIDE_HISTORY', externalProviderVerification: false },
+    metadata: { makerUserId: input.makerUserId, verifierUserId: input.verifiedByUserId, verificationMode, amountPaise: String(input.amountPaise), currency: 'INR', externalReferenceHash, evidenceReference: input.evidenceReference.trim(), evidenceSha256, statementDate: input.statementDate.toISOString().slice(0, 10), ledgerTransactionId: ledger.id, rewardFundAccountId: rewardFund.id, fundingRequestId: input.fundingRequestId, verificationMethod: 'MANUAL_RECEIVER_SIDE_HISTORY', externalProviderVerification: false },
   } });
   return { record, ledgerTransaction: ledger, replayed: false };
 }
@@ -307,13 +309,15 @@ export async function decideRewardFundFundingRequest(tx: Prisma.TransactionClien
   await tx.$queryRaw`SELECT id FROM reward_fund_funding_requests WHERE id = ${input.requestId}::uuid FOR UPDATE`;
   const request = await tx.rewardFundFundingRequest.findUnique({ where: { id: input.requestId }, include: { fundingRecord: true } });
   if (!request) throw new HttpError(404, 'REWARD_FUNDING_REQUEST_NOT_FOUND', 'Reward funding request was not found.');
-  assertIndependentFundingVerifier(request.makerUserId, input.verifierUserId);
+  const verificationMode = request.makerUserId === input.verifierUserId
+    ? 'SINGLE_SUPER_ADMIN_SELF_VERIFIED'
+    : 'INDEPENDENT_SUPER_ADMIN';
   if (request.status === 'VERIFIED' && input.decision === 'VERIFY') return { request, record: request.fundingRecord, replayed: true, pendingRewardsProcessed: 0, pendingRewardPaise: 0n };
   if (request.status === 'REJECTED' && input.decision === 'REJECT') return { request, record: null, replayed: true, pendingRewardsProcessed: 0, pendingRewardPaise: 0n };
   if (!['PENDING_PAYMENT', 'PENDING_VERIFICATION'].includes(request.status)) throw new HttpError(409, 'REWARD_FUNDING_REQUEST_ALREADY_DECIDED', 'This reward-funding request has already been decided.');
   if (input.decision === 'REJECT') {
     const updated = await tx.rewardFundFundingRequest.update({ where: { id: request.id }, data: { status: 'REJECTED', verifiedByUserId: input.verifierUserId, decisionReason: input.reason.trim(), decidedAt: new Date() } });
-    await tx.auditLog.create({ data: { actorId: input.verifierUserId, action: 'REWARD_FUNDING_REJECTED', target: `REWARD_FUND_FUNDING_REQUEST:${request.id}`, reason: input.reason.trim(), metadata: { makerUserId: request.makerUserId, verifierUserId: input.verifierUserId, amountPaise: String(request.amountPaise), paymentReferenceHash: request.paymentReferenceHash, ledgerTransactionId: null } } });
+    await tx.auditLog.create({ data: { actorId: input.verifierUserId, action: 'REWARD_FUNDING_REJECTED', target: `REWARD_FUND_FUNDING_REQUEST:${request.id}`, reason: input.reason.trim(), metadata: { makerUserId: request.makerUserId, verifierUserId: input.verifierUserId, verificationMode, amountPaise: String(request.amountPaise), paymentReferenceHash: request.paymentReferenceHash, ledgerTransactionId: null } } });
     return { request: updated, record: null, replayed: false, pendingRewardsProcessed: 0, pendingRewardPaise: 0n };
   }
   if (request.status !== 'PENDING_VERIFICATION' || !request.paymentReferenceHash || !input.paymentReference) {
@@ -340,7 +344,7 @@ export async function decideRewardFundFundingRequest(tx: Prisma.TransactionClien
     makerUserId: request.makerUserId,
   });
   const updated = await tx.rewardFundFundingRequest.update({ where: { id: request.id }, data: { status: 'VERIFIED', verifiedByUserId: input.verifierUserId, decisionReason: input.reason.trim(), ledgerTransactionId: result.ledgerTransaction.id, decidedAt: new Date() } });
-  await tx.auditLog.create({ data: { actorId: input.verifierUserId, action: 'REWARD_FUNDING_VERIFIED', target: `REWARD_FUND_FUNDING_REQUEST:${request.id}`, reason: input.reason.trim(), metadata: { makerUserId: request.makerUserId, verifierUserId: input.verifierUserId, amountPaise: String(request.amountPaise), paymentReferenceHash: request.paymentReferenceHash, paymentReferenceMasked: request.paymentReferenceMasked, recipientVpa: request.recipientVpa, verificationMethod: 'MANUAL_RECEIVER_SIDE_HISTORY', externalProviderVerification: false, ledgerTransactionId: result.ledgerTransaction.id, fundingRecordId: result.record.id } } });
+  await tx.auditLog.create({ data: { actorId: input.verifierUserId, action: 'REWARD_FUNDING_VERIFIED', target: `REWARD_FUND_FUNDING_REQUEST:${request.id}`, reason: input.reason.trim(), metadata: { makerUserId: request.makerUserId, verifierUserId: input.verifierUserId, verificationMode, amountPaise: String(request.amountPaise), paymentReferenceHash: request.paymentReferenceHash, paymentReferenceMasked: request.paymentReferenceMasked, recipientVpa: request.recipientVpa, verificationMethod: 'MANUAL_RECEIVER_SIDE_HISTORY', externalProviderVerification: false, ledgerTransactionId: result.ledgerTransaction.id, fundingRecordId: result.record.id } } });
   const pending = await processPendingRewardAccruals(tx, input.verifierUserId);
   return { request: updated, record: result.record, replayed: result.replayed, pendingRewardsProcessed: pending.processed, pendingRewardPaise: pending.creditedPaise };
 }

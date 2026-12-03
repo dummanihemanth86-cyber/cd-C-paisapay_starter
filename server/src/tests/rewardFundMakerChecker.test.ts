@@ -64,17 +64,21 @@ function makeTx(role = 'SUPER_ADMIN') {
 
 afterEach(() => Object.assign(env, previous));
 
-describe('Reward Funding maker-checker service enforcement', () => {
-  it('rejects the funding request maker before any decision or ledger write', async () => {
+describe('Reward Funding single-SUPER_ADMIN verification', () => {
+  it('allows the active SUPER_ADMIN maker to verify and records self-verification in audit metadata', async () => {
     env.rewardFundFundingEnabled = true;
     env.rewardFundReceiverVpa = requestRow.recipientVpa;
     env.p2pOrderRewardFundAccountId = REWARD_FUND_ACCOUNT_ID;
     env.p2pOrderRewardFundingSource = 'DEDICATED_REWARD_FUND';
-    const { tx } = makeTx();
-    await expect(decideRewardFundFundingRequest(tx, {
+    const { tx, auditRows } = makeTx();
+    const result = await decideRewardFundFundingRequest(tx, {
       requestId, verifierUserId: makerId, decision: 'VERIFY', reason: 'Verified receiver-side test receipt',
       paymentReference: reference, receivedAmountPaise: 100_000, receivedVpa: requestRow.recipientVpa, receiverConfirmed: true,
-    })).rejects.toMatchObject({ code: 'REWARD_FUNDING_MAKER_CHECKER_REQUIRED' });
+    });
+    expect(result.request.status).toBe('VERIFIED');
+    expect(auditRows.map((row) => row.metadata)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ makerUserId: makerId, verifierUserId: makerId, verificationMode: 'SINGLE_SUPER_ADMIN_SELF_VERIFIED' }),
+    ]));
   });
 
   it('rejects a non-SUPER_ADMIN attempting a funding decision', async () => {
@@ -85,7 +89,7 @@ describe('Reward Funding maker-checker service enforcement', () => {
     })).rejects.toMatchObject({ code: 'SUPER_ADMIN_REQUIRED' });
   });
 
-  it('allows a distinct active SUPER_ADMIN to verify and audits maker and verifier IDs', async () => {
+  it('allows a distinct active SUPER_ADMIN to verify and audits independent verification', async () => {
     env.rewardFundFundingEnabled = true;
     env.rewardFundReceiverVpa = requestRow.recipientVpa;
     env.p2pOrderRewardFundAccountId = REWARD_FUND_ACCOUNT_ID;
@@ -97,7 +101,7 @@ describe('Reward Funding maker-checker service enforcement', () => {
     });
     expect(result.request.status).toBe('VERIFIED');
     expect(auditRows.map((row) => row.metadata)).toEqual(expect.arrayContaining([
-      expect.objectContaining({ makerUserId: makerId, verifierUserId: verifierId, externalProviderVerification: false }),
+      expect.objectContaining({ makerUserId: makerId, verifierUserId: verifierId, verificationMode: 'INDEPENDENT_SUPER_ADMIN', externalProviderVerification: false }),
     ]));
   });
 });

@@ -105,11 +105,14 @@ describe('reward reserve manual funding', () => {
     } finally { env.rewardFundFundingEnabled = previous; }
   });
 
-  it('rejects a funding maker as verifier inside the ledger service', async () => {
+  it('records same-admin funding as self-verified in the reserve ledger audit', async () => {
     const fixture = fundingTx();
-    await expect(recordRewardFundFunding(fixture.tx, { ...input, makerUserId: adminId })).rejects.toMatchObject({ code: 'REWARD_FUNDING_MAKER_CHECKER_REQUIRED' });
-    expect(fixture.calls.ledgerCreate).not.toHaveBeenCalled();
-    expect(fixture.calls.fundingCreate).not.toHaveBeenCalled();
+    env.rewardFundFundingEnabled = true;
+    const result = await recordRewardFundFunding(fixture.tx, { ...input, makerUserId: adminId });
+    expect(result.replayed).toBe(false);
+    const ledger = fixture.calls.ledgerCreate.mock.calls[0][0] as any;
+    expect(ledger.data.metadata).toMatchObject({ makerUserId: adminId, verifierUserId: adminId, verificationMode: 'SINGLE_SUPER_ADMIN_SELF_VERIFIED' });
+    expect(fixture.calls.auditCreate.mock.calls[0][0]).toMatchObject({ data: { metadata: expect.objectContaining({ makerUserId: adminId, verifierUserId: adminId, verificationMode: 'SINGLE_SUPER_ADMIN_SELF_VERIFIED' }) } });
   });
 
   it('records a balanced cash-to-reward-fund journal and hash-only evidence atomically', async () => {
