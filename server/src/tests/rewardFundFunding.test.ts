@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
 import type { Prisma } from '../generated/prisma/client.js';
 import type { PrismaClient } from '../generated/prisma/client.js';
 import { env } from '../config/env.js';
@@ -67,6 +68,77 @@ function fundingTx(overrides: Record<string, unknown> = {}) {
 }
 
 describe('reward reserve manual funding', () => {
+  it('provides an empty reserve account while keeping real funding and credits gated', async () => {
+    const previous = {
+      fundingEnabled: env.rewardFundFundingEnabled,
+      receiverVpa: env.rewardFundReceiverVpa,
+      accountId: env.p2pOrderRewardFundAccountId,
+      fundingSource: env.p2pOrderRewardFundingSource,
+      rewardsEnabled: env.p2pOrderRewardEnabled,
+      productionApproved: env.p2pOrderRewardProductionApproved,
+      reconciliationVerified: env.p2pOrderRewardExternalReconciliationVerified,
+      nodeEnv: env.nodeEnv,
+      explicitRenderStaging: env.isExplicitRenderStaging,
+    };
+    try {
+      env.rewardFundFundingEnabled = true;
+      env.rewardFundReceiverVpa = 'reward-test@paisapay.invalid';
+      env.p2pOrderRewardFundAccountId = REWARD_FUND_ACCOUNT_ID;
+      env.p2pOrderRewardFundingSource = 'DEDICATED_REWARD_FUND';
+      env.p2pOrderRewardEnabled = false;
+      env.p2pOrderRewardProductionApproved = false;
+      env.p2pOrderRewardExternalReconciliationVerified = false;
+      env.nodeEnv = 'production';
+      env.isExplicitRenderStaging = false;
+
+      const db = {
+        $queryRaw: async () => [{ id: REWARD_FUND_ACCOUNT_ID, type: 'REWARD_FUND', currency: 'INR', balance: 0n, allCredits: 0n, allDebits: 0n, recordedFunding: 0n, fundingCredits: 0n, rewardDebits: 0n, liabilityCredits: 0n, walletAvailable: 0n, ledgerAvailable: 0n, walletPending: 0n, ledgerPending: 0n, walletReserved: 0n, ledgerReserved: 0n, fundingMismatchCount: 0, rewardMismatchCount: 0 }],
+        rewardFundFundingRecord: { count: async () => 0, aggregate: async () => ({ _sum: { amountPaise: null } }), findMany: async () => [] },
+        rewardFundFundingRequest: { findMany: async () => [] },
+        rewardWallet: { aggregate: async () => ({ _sum: { pendingPaise: null, totalEarnedPaise: null } }) },
+        rewardLedgerEntry: {
+          aggregate: async () => ({ _sum: { amountPaise: null }, _count: { _all: 0 } }),
+          findMany: async () => [],
+        },
+        p2pDepositOrder: { findMany: async () => [] },
+        ledgerTransaction: { findMany: async () => [] },
+      } as unknown as PrismaClient;
+
+      const dashboard = await readRewardFundDashboard(db, adminId);
+      expect(dashboard.readiness).toMatchObject({
+        fundingIntake: { status: 'READY', canStart: true },
+        reserveIntegrity: { status: 'RECONCILED' },
+        rewardPosting: { status: 'BLOCKED' },
+        activationReady: false,
+        balancePaise: '0',
+        totalFundedPaise: '0',
+      });
+      expect(dashboard.readiness.rewardPosting.blockers).toContain('P2P_ORDER_REWARD_ENABLED is false.');
+      expect(dashboard.readiness.rewardPosting.blockers).toContain('Reward reserve has no positive posted balance.');
+      expect(dashboard.readiness.rewardPosting.blockers).toContain('Production reward approval is not recorded.');
+      expect(dashboard.readiness.rewardPosting.blockers).toContain('External reward-fund reconciliation is not attested.');
+    } finally {
+      env.rewardFundFundingEnabled = previous.fundingEnabled;
+      env.rewardFundReceiverVpa = previous.receiverVpa;
+      env.p2pOrderRewardFundAccountId = previous.accountId;
+      env.p2pOrderRewardFundingSource = previous.fundingSource;
+      env.p2pOrderRewardEnabled = previous.rewardsEnabled;
+      env.p2pOrderRewardProductionApproved = previous.productionApproved;
+      env.p2pOrderRewardExternalReconciliationVerified = previous.reconciliationVerified;
+      env.nodeEnv = previous.nodeEnv;
+      env.isExplicitRenderStaging = previous.explicitRenderStaging;
+    }
+  });
+
+  it('migration provisions only the stable empty reward-reserve account', () => {
+    const migration = readFileSync(new URL('../../prisma/migrations/20261204120000_provision_reward_fund_reserve_account/migration.sql', import.meta.url), 'utf8');
+    expect(migration).toContain("VALUES ('00000000-0000-4000-8000-000000000103', NULL, 'REWARD_FUND', 'INR')");
+    expect(migration).toContain('ON CONFLICT ("id") DO NOTHING');
+    expect(migration).toContain('Dedicated reward reserve account ID is occupied by an incompatible ledger account');
+    expect(migration).not.toMatch(/INSERT\s+INTO\s+"?ledger_(entries|transactions)"?/i);
+    expect(migration).not.toMatch(/INSERT\s+INTO\s+"?reward_(fund_funding_records|wallets|ledger_entries)"?/i);
+  });
+
   it('keeps funding-intake, reserve-integrity, reward-posting and reserve-ledger statuses distinct', async () => {
     env.rewardFundFundingEnabled = false;
     env.p2pOrderRewardEnabled = false;
