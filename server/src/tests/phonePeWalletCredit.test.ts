@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { env } from '../config/env.js';
-import { decidePhonePeWalletCredit, createPhonePeWalletCreditRequest } from '../modules/admin/phonePeWalletCredit.js';
+import { decidePhonePeWalletCredit, createPhonePeWalletCreditRequest, readPhonePeWalletCreditReadiness } from '../modules/admin/phonePeWalletCredit.js';
 import { ADMIN_PHONEPE_FUND_ID as ADMIN_ADJUSTMENT_FUND_ID, ADMIN_PHONEPE_SETTLEMENT_CASH_ID as ADMIN_SETTLEMENT_CASH_ID } from '../modules/admin/phonePeWalletCredit.js';
 
 const makerId = '00000000-0000-4000-8000-000000000201';
@@ -75,6 +75,55 @@ const createInput = {
 };
 
 describe('Admin PhonePe wallet credit workflow', () => {
+  it('reconciles only PhonePe-linked journals and ignores unrelated entries in shared Admin ledger accounts', async () => {
+    const sqlCalls: string[] = [];
+    const db = {
+      $queryRaw: vi.fn(async (parts: TemplateStringsArray) => {
+        const sql = parts.join('?');
+        sqlCalls.push(sql);
+        if (sql.includes('_prisma_migrations')) return [{ credits: true, cash: true }];
+        if (sql.includes('WITH per_transaction')) return [{ debits: '10000', credits: '10000', unbalanced: 0n }];
+        if (sql.includes('WITH completed')) return [{ count: 0n }];
+        return [];
+      }),
+      ledgerAccount: { findMany: vi.fn(async () => [
+        { id: ADMIN_ADJUSTMENT_FUND_ID, type: 'ADMIN_ADJUSTMENT_FUND' },
+        { id: ADMIN_SETTLEMENT_CASH_ID, type: 'SETTLEMENT_CASH' },
+      ]) },
+    } as any;
+
+    const result = await readPhonePeWalletCreditReadiness(db);
+    const reconciliationSql = sqlCalls.find((sql) => sql.includes('WITH completed')) ?? '';
+
+    expect(result.completedRequestReconciliation).toBe('RECONCILED');
+    expect(reconciliationSql).toContain("t.reference_type = 'ADMIN_PHONEPE_CREDIT'");
+    expect(reconciliationSql).toContain("t.event_type = 'ADMIN_PHONEPE_RECEIPT'");
+    expect(reconciliationSql).toContain("t.idempotency_key LIKE 'ADMIN_PHONEPE_CREDIT:%'");
+    expect(reconciliationSql).not.toContain('balance_mismatch');
+    expect(reconciliationSql).not.toContain('SUM(debit_paise - credit_paise)');
+    expect(reconciliationSql).not.toContain('SUM(credit_paise - debit_paise)');
+  });
+
+  it('continues to block Admin Credits when PhonePe-specific reconciliation detects an inconsistent journal', async () => {
+    const db = {
+      $queryRaw: vi.fn(async (parts: TemplateStringsArray) => {
+        const sql = parts.join('?');
+        if (sql.includes('_prisma_migrations')) return [{ credits: true, cash: true }];
+        if (sql.includes('WITH per_transaction')) return [{ debits: '10000', credits: '10000', unbalanced: 0n }];
+        if (sql.includes('WITH completed')) return [{ count: 1n }];
+        return [];
+      }),
+      ledgerAccount: { findMany: vi.fn(async () => [
+        { id: ADMIN_ADJUSTMENT_FUND_ID, type: 'ADMIN_ADJUSTMENT_FUND' },
+        { id: ADMIN_SETTLEMENT_CASH_ID, type: 'SETTLEMENT_CASH' },
+      ]) },
+    } as any;
+
+    const result = await readPhonePeWalletCreditReadiness(db);
+    expect(result.completedRequestReconciliation).toBe('DISCREPANCY');
+    expect(result.blockers).toContain('Admin PhonePe credit ledger reconciliation is discrepancy.');
+  });
+
   it('rejects fractional-rupee amounts before creating a request', async () => {
     const { tx, calls } = makeTx();
     await expect(createPhonePeWalletCreditRequest(tx, { ...createInput, amountPaise: 10_050 }))

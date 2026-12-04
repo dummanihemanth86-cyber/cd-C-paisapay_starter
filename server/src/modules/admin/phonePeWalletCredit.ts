@@ -75,27 +75,27 @@ export async function readPhonePeWalletCreditReadiness(db: Prisma.TransactionCli
             OR (SELECT COALESCE(SUM(e.credit_paise), 0) FROM ledger_entries e WHERE e.transaction_id = x.funding_ledger_transaction_id AND e.account_id = ${ADMIN_PHONEPE_FUND_ID}::uuid) <> x.amount_paise
             OR (SELECT COALESCE(SUM(e.debit_paise), 0) FROM ledger_entries e WHERE e.transaction_id = x.ledger_transaction_id AND e.account_id = ${ADMIN_PHONEPE_FUND_ID}::uuid) <> x.amount_paise
             OR (SELECT COALESCE(SUM(e.credit_paise), 0) FROM ledger_entries e JOIN ledger_accounts a ON a.id = e.account_id WHERE e.transaction_id = x.ledger_transaction_id AND a.user_id = x.target_user_id AND a.type::text = 'AVAILABLE') <> x.amount_paise
+            OR (SELECT COUNT(*) FROM ledger_entries e WHERE e.transaction_id = x.funding_ledger_transaction_id) <> 2
+            OR (SELECT COUNT(*) FROM ledger_entries e WHERE e.transaction_id = x.ledger_transaction_id) <> 2
             OR NOT EXISTS (SELECT 1 FROM admin_phonepe_credit_requests r WHERE r.id = x.id AND r.payment_reference_hash IS NOT NULL AND r.payment_reference_masked IS NOT NULL)
       ), invalid_pending AS (
         SELECT id FROM admin_phonepe_credit_requests
          WHERE status::text <> 'COMPLETED' AND (funding_ledger_transaction_id IS NOT NULL OR ledger_transaction_id IS NOT NULL OR payment_reference_hash IS NOT NULL OR payment_reference_masked IS NOT NULL)
-      ), orphaned_account_entries AS (
-        SELECT DISTINCT t.id
-          FROM ledger_transactions t JOIN ledger_entries e ON e.transaction_id = t.id
-         WHERE e.account_id IN (${ADMIN_PHONEPE_SETTLEMENT_CASH_ID}::uuid, ${ADMIN_PHONEPE_FUND_ID}::uuid)
+      ), orphaned_phonepe_transactions AS (
+        SELECT t.id
+          FROM ledger_transactions t
+         WHERE (t.reference_type = 'ADMIN_PHONEPE_CREDIT'
+             OR t.event_type = 'ADMIN_PHONEPE_RECEIPT'
+             OR t.idempotency_key LIKE 'ADMIN_PHONEPE_RECEIPT:%'
+             OR t.idempotency_key LIKE 'ADMIN_PHONEPE_CREDIT:%')
            AND NOT EXISTS (
              SELECT 1 FROM admin_phonepe_credit_requests r
-              WHERE r.status::text = 'COMPLETED' AND t.reference_type = 'ADMIN_PHONEPE_CREDIT' AND t.reference_id = r.id::text
+              WHERE r.status::text = 'COMPLETED' AND t.reference_id = r.id::text
                 AND t.id IN (r.funding_ledger_transaction_id, r.ledger_transaction_id)
            )
-      ), balance_mismatch AS (
-        SELECT 1 AS mismatch
-         WHERE (SELECT COALESCE(SUM(debit_paise - credit_paise), 0) FROM ledger_entries WHERE account_id = ${ADMIN_PHONEPE_SETTLEMENT_CASH_ID}::uuid)
-             <> (SELECT COALESCE(SUM(amount_paise), 0) FROM admin_phonepe_credit_requests WHERE status::text = 'COMPLETED')
-            OR (SELECT COALESCE(SUM(credit_paise - debit_paise), 0) FROM ledger_entries WHERE account_id = ${ADMIN_PHONEPE_FUND_ID}::uuid) <> 0
       )
       SELECT ((SELECT COUNT(*) FROM inconsistent) + (SELECT COUNT(*) FROM invalid_pending)
-          + (SELECT COUNT(*) FROM orphaned_account_entries) + (SELECT COUNT(*) FROM balance_mismatch))::bigint AS count`
+          + (SELECT COUNT(*) FROM orphaned_phonepe_transactions))::bigint AS count`
       .then((rows) => rows[0]?.count === 0n ? 'RECONCILED' : 'DISCREPANCY').catch(() => 'CHECK_FAILED'),
   ]);
 
