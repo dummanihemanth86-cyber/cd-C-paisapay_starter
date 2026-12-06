@@ -78,6 +78,17 @@ jobs:
           test -s apps/admin-app/dist/admin-version.json
           grep -q '"apiBase":"https://paisapay-api-staging.onrender.com"' apps/admin-app/dist/admin-version.json
 
+      - name: Add PaisaPay download website
+        shell: bash
+        run: |
+          mkdir -p apps/admin-app/dist/download
+          cp website/index.html website/styles.css apps/admin-app/dist/download/
+          cp -R website/assets apps/admin-app/dist/download/assets
+          test -s apps/admin-app/dist/download/index.html
+          test -s apps/admin-app/dist/download/styles.css
+          test -s apps/admin-app/dist/download/assets/paisapay-crowned-rupee-mark.png
+          node --test website/tests/downloadPage.test.cjs
+
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
 
