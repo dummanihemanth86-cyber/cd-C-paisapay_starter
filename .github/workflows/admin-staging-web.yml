@@ -63,20 +63,22 @@ jobs:
         working-directory: apps/admin-app
         run: npx expo export --platform web --no-bytecode
 
-      - name: Verify staging build has no production API or credentials
+      - name: Verify staging API selection and no credentials
         shell: bash
         run: |
-          if grep -R -n --include='*.js' --include='*.json' 'paisapay-api.onrender.com' apps/admin-app/dist; then
-            echo 'Production API URL was found in the exported staging bundle.' >&2
-            exit 1
-          fi
           if grep -R -n --include='*.js' --include='*.json' -E '(RENFLAIR_API_KEY|SESSION_HASH_SECRET|BANK_ACCOUNT_ENCRYPTION_KEY|DATABASE_URL=)' apps/admin-app/dist; then
             echo 'A server secret name was found in the exported frontend bundle.' >&2
             exit 1
           fi
+          node --test apps/admin-app/apiEnvironment.test.cjs
+          node -e 'const { STAGING_API, resolveAdminApiBaseUrl } = require("./apps/admin-app/apiEnvironment.cjs"); const resolved = resolveAdminApiBaseUrl({ apiUrl: process.env.EXPO_PUBLIC_API_URL, deploymentEnv: process.env.EXPO_PUBLIC_ADMIN_DEPLOYMENT_ENV, isDev: false }); if (resolved !== STAGING_API) process.exit(1);'
           test -s apps/admin-app/dist/index.html
           test -s apps/admin-app/dist/admin-version.json
           grep -q '"apiBase":"https://paisapay-api-staging.onrender.com"' apps/admin-app/dist/admin-version.json
+          if ! grep -R -q --include='*.js' 'paisapay-api-staging.onrender.com' apps/admin-app/dist; then
+            echo 'Staging API origin was not found in the exported Admin bundle.' >&2
+            exit 1
+          fi
 
       - name: Add PaisaPay download website
         shell: bash

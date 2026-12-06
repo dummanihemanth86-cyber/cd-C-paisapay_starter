@@ -66,6 +66,9 @@ test('Pages workflow publishes the download-only website and required relative a
   assert.match(pagesWorkflow, /cp -R website\/assets apps\/admin-app\/dist\/download\/assets/);
   assert.match(pagesWorkflow, /node --test website\/tests\/downloadPage\.test\.cjs/);
   assert.doesNotMatch(pagesWorkflow, /cp download-site\/index\.html/);
+  assert.match(pagesWorkflow, /node --test apps\/admin-app\/apiEnvironment\.test\.cjs/);
+  assert.match(pagesWorkflow, /EXPO_PUBLIC_ADMIN_DEPLOYMENT_ENV, isDev: false/);
+  assert.match(pagesWorkflow, /paisapay-api-staging\.onrender\.com' apps\/admin-app\/dist/);
   assert.match(html, /href="\.\/styles\.css"/);
   assert.match(html, /src="\.\/assets\/paisapay-crowned-rupee-mark\.png"/);
 });
